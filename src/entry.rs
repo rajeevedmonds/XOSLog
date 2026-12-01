@@ -202,8 +202,10 @@ pub struct LogEntry {
 impl LogEntry {
     /// Create a new log record with no structured fields.
     ///
-    /// The timestamp is a placeholder; [`Logger::log`] stamps the record with
-    /// the real wall-clock time before enqueueing it.
+    /// The timestamp is a placeholder and reading the clock is left to
+    /// [`Logger::log`], which stamps the record once with the real wall-clock
+    /// time before enqueueing it. Set [`LogEntry::timestamp`] directly if you
+    /// need a record timestamped before it is logged.
     #[must_use]
     pub fn new(
         level: Level,
@@ -213,7 +215,7 @@ impl LogEntry {
         line: u32,
     ) -> LogEntry {
         LogEntry {
-            timestamp: Timestamp::now(0),
+            timestamp: Timestamp::placeholder(),
             level,
             message,
             target,

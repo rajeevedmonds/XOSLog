@@ -18,6 +18,8 @@ enforced at compile time).
     back to stderr instead of spinning on a dead sink.
   - If the writer thread dies, callers log synchronously to stderr as a last
     resort rather than silently dropping records.
+  - After `fork()` the child has no writer thread, so once the inherited queue
+    fills it logs synchronously to stderr instead of blocking forever.
   - `flush()` and `shutdown()` give deterministic draining and teardown.
 - **Size-based and time-based file rotation** with a bounded number of
   backups. Rotate when the file exceeds a size threshold, on a wall-clock

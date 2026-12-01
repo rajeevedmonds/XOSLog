@@ -7,6 +7,23 @@
 
 use std::fmt;
 
+// Test-only counter of clock reads performed on the current thread.
+//
+// Lets a unit test assert exactly how many times `Timestamp::now` is called
+// per log record without touching production builds or needing a syscall
+// tracer. Thread-local so concurrently running tests cannot pollute the
+// count.
+#[cfg(test)]
+thread_local! {
+    static CLOCK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of `Timestamp::now` calls made by the current thread so far.
+#[cfg(test)]
+pub(crate) fn clock_reads() -> usize {
+    CLOCK_READS.with(std::cell::Cell::get)
+}
+
 const MICROS_PER_SECOND: i128 = 1_000_000;
 const MICROS_PER_MINUTE: i128 = 60_000_000;
 const MICROS_PER_HOUR: i128 = 3_600_000_000;
@@ -35,10 +52,29 @@ pub struct Timestamp {
 }
 
 impl Timestamp {
+    /// The placeholder value carried by a record that has not been logged yet.
+    ///
+    /// Cost-free by construction: a record is only stamped for real once, in
+    /// [`crate::Logger::log`].
+    pub(crate) const fn placeholder() -> Timestamp {
+        Timestamp {
+            year: 1970,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            microsecond: 0,
+            offset_seconds: 0,
+        }
+    }
+
     /// The current wall-clock time shifted by `offset_seconds` relative to
     /// UTC. Pass `0` for UTC, or e.g. `19800` for UTC+05:30.
     #[must_use]
     pub fn now(offset_seconds: i32) -> Timestamp {
+        #[cfg(test)]
+        CLOCK_READS.with(|reads| reads.set(reads.get() + 1));
         let micros = unix_micros() + i128::from(offset_seconds) * MICROS_PER_SECOND;
         from_unix_micros(micros, offset_seconds)
     }

@@ -10,9 +10,9 @@
 //! thread-safe queue and a dedicated writer thread drains the queue, formats
 //! records and writes them to the configured sink (standard output, standard
 //! error, a size- and optionally time-rotating file, or the syslog daemon).
-//! This keeps logging
-//! calls cheap and lock-free for callers while a single serialized writer
-//! guarantees that records from any number of threads are never interleaved.
+//! This keeps logging calls cheap for callers — a timestamp plus a send on a
+//! bounded channel — while a single serialized writer guarantees that records
+//! from any number of threads are never interleaved.
 //!
 //! The library is *robust*:
 //!
@@ -21,6 +21,9 @@
 //!   to standard error after a configurable number of consecutive failures.
 //! - If the writer thread dies, callers fall back to writing synchronously to
 //!   standard error so records are never silently lost.
+//! - In a process created by `fork()` there is no writer thread, so a child
+//!   that fills the inherited queue logs synchronously to standard error
+//!   instead of blocking forever.
 //! - A bounded queue with an explicit [`Backpressure`] policy prevents
 //!   unbounded memory growth.
 //! - [`Logger::flush`] and [`Logger::shutdown`] provide deterministic

@@ -2,7 +2,6 @@
 //! and the `log_*!` macros.
 
 use std::io::Write as _;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -40,9 +39,10 @@ enum SinkSource {
     Stdout,
     /// Standard error.
     Stderr,
-    /// A rotating file at `path`, with `max_size`, `max_backups` and an
-    /// optional time-based [`RotationInterval`].
-    File(PathBuf, u64, usize, RotationInterval),
+    /// An already-opened rotating file sink. The file is opened exactly once,
+    /// by [`LoggerBuilder::to_file_with_interval`], and reused by
+    /// [`LoggerBuilder::build`].
+    File(FileSink),
     /// The local syslog daemon.
     Syslog(SyslogSink),
     /// A remote syslog server over UDP.
@@ -63,7 +63,11 @@ enum Message {
 
 /// Shared state between all [`Logger`] clones.
 struct Inner {
-    tx: Mutex<SyncSender<Message>>,
+    /// Sender to the writer thread.
+    ///
+    /// [`SyncSender`] is `Send + Sync`, so every clone can send without any
+    /// extra lock of its own; the channel serializes internally.
+    tx: SyncSender<Message>,
     /// Base threshold level, stored as a [`Level`] code so it can be changed
     /// at runtime through [`Logger::set_level`].
     level: AtomicU8,
@@ -74,6 +78,9 @@ struct Inner {
     closed: AtomicBool,
     dropped: AtomicUsize,
     json: bool,
+    /// Process that owns the writer thread, compared against the current one by
+    /// [`Logger::is_forked`].
+    pid: u32,
 }
 
 /// A handle to a running logger.
@@ -158,6 +165,12 @@ impl Logger {
     /// thread's current context (see [`crate::push_context`]) is merged into
     /// the record's fields. If the writer thread has died, the record is
     /// written synchronously to standard error as a last resort.
+    ///
+    /// A forked child has no writer thread (only the forking thread survives),
+    /// so it inherits a sender that nothing drains. Rather than block forever
+    /// once that queue fills, the child writes its records synchronously to
+    /// standard error from then on; the records already sitting in the
+    /// inherited queue are never written.
     pub fn log(&self, mut entry: LogEntry) {
         if self.inner.closed.load(Ordering::Acquire) {
             return;
@@ -168,11 +181,27 @@ impl Logger {
         entry.timestamp = Timestamp::now(self.inner.time_offset_seconds);
         entry = entry.merge_context(crate::context::current_context());
 
-        let tx = self.tx_guard();
+        let tx = &self.inner.tx;
         let msg = Message::Log(entry);
 
         let send_result = match self.inner.backpressure {
-            Backpressure::Block => tx.send(msg),
+            // Probe first: `send` parks once the queue is full, and the fork
+            // check needs a `getpid` that must stay off the hot path.
+            Backpressure::Block => match tx.try_send(msg) {
+                Ok(()) => return,
+                Err(TrySendError::Full(queued)) => {
+                    if let Message::Log(entry) = &queued {
+                        if self.is_forked() {
+                            // Nothing will ever drain this queue in a child, so
+                            // parking on it would hang the process forever.
+                            let _ = emergency_write(entry, self.inner.json);
+                            return;
+                        }
+                    }
+                    tx.send(queued)
+                }
+                Err(TrySendError::Disconnected(queued)) => Err(mpsc::SendError(queued)),
+            },
             Backpressure::DropNewest => match tx.try_send(msg) {
                 Ok(()) => return,
                 Err(TrySendError::Full(queued)) => {
@@ -247,14 +276,22 @@ impl Logger {
         self.inner.dropped.load(Ordering::Relaxed)
     }
 
-    /// Send a control message to the writer thread.
-    fn send_ctrl(&self, msg: Message) -> bool {
-        self.tx_guard().send(msg).is_ok()
+    /// Whether this process is a `fork()` child of the one that built the
+    /// logger, and therefore has no writer thread.
+    ///
+    /// Costs a `getpid` syscall, so it is called only where the alternative is
+    /// blocking forever on a queue nothing will drain.
+    fn is_forked(&self) -> bool {
+        self.inner.pid != std::process::id()
     }
 
-    /// Lock the sender, surviving poisoning.
-    fn tx_guard(&self) -> std::sync::MutexGuard<'_, SyncSender<Message>> {
-        self.inner.tx.lock().unwrap_or_else(|e| e.into_inner())
+    /// Send a control message to the writer thread.
+    ///
+    /// Yields `false` without sending in a forked child, where no writer exists
+    /// to acknowledge: `flush`/`shutdown` would otherwise wait for an ack that
+    /// never arrives.
+    fn send_ctrl(&self, msg: Message) -> bool {
+        !self.is_forked() && self.inner.tx.send(msg).is_ok()
     }
 }
 
@@ -443,13 +480,10 @@ impl LoggerBuilder {
         max_backups: usize,
         interval: RotationInterval,
     ) -> std::io::Result<LoggerBuilder> {
-        FileSink::open_with_interval(&path, max_size, max_backups, interval)?;
-        self.set_single_sink(SinkSource::File(
-            path.as_ref().to_path_buf(),
-            max_size,
-            max_backups,
-            interval,
-        ));
+        // Open once here and hand the open sink to `build()`. Opening again
+        // there would create a second handle to the same path.
+        let sink = FileSink::open_with_interval(&path, max_size, max_backups, interval)?;
+        self.set_single_sink(SinkSource::File(sink));
         Ok(self)
     }
 
@@ -565,9 +599,7 @@ impl LoggerBuilder {
             let sink: Box<dyn Sink> = match source {
                 SinkSource::Stdout => Box::new(StdoutSink),
                 SinkSource::Stderr => Box::new(StderrSink),
-                SinkSource::File(path, max_size, max_backups, interval) => Box::new(
-                    FileSink::open_with_interval(path, max_size, max_backups, interval)?,
-                ),
+                SinkSource::File(sink) => Box::new(sink),
                 SinkSource::Syslog(sink) => Box::new(sink),
                 SinkSource::RemoteSyslog(sink) => Box::new(sink),
                 SinkSource::Custom(sink) => sink,
@@ -589,7 +621,7 @@ impl LoggerBuilder {
         });
 
         let inner = Arc::new(Inner {
-            tx: Mutex::new(tx),
+            tx,
             level: AtomicU8::new(self.level.code()),
             filter,
             time_offset_seconds: self.time_offset_seconds,
@@ -598,6 +630,7 @@ impl LoggerBuilder {
             closed: AtomicBool::new(false),
             dropped: AtomicUsize::new(0),
             json,
+            pid: std::process::id(),
         });
 
         Ok(Logger { inner })
@@ -887,4 +920,73 @@ macro_rules! log_warn {
 #[macro_export]
 macro_rules! log_error {
     ($($arg:tt)*) => { $crate::log!($crate::Level::Error, $($arg)*) };
+}
+
+#[cfg(test)]
+mod clock_read_tests {
+    use super::*;
+
+    /// A sink that discards everything; keeps the writer thread cheap so the
+    /// measurement reflects the calling thread only.
+    struct NullSink;
+
+    impl Sink for NullSink {
+        fn write_bytes(&mut self, _bytes: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn logger() -> Logger {
+        LoggerBuilder::new()
+            .level(Level::Trace)
+            .ignore_env_filter()
+            .sink(NullSink)
+            .build()
+            .unwrap()
+    }
+
+    /// One `logger.info(..)` call should read the wall clock exactly once: the
+    /// record cannot be both stamped by its constructor and re-stamped by
+    /// `log()`.
+    #[test]
+    fn one_record_reads_the_clock_once() {
+        let logger = logger();
+        logger.flush();
+
+        let before = crate::time::clock_reads();
+        logger.info("clock probe");
+        let after = crate::time::clock_reads();
+        logger.flush();
+
+        assert_eq!(
+            after - before,
+            1,
+            "logger.info() read the wall clock {} time(s) for a single record",
+            after - before
+        );
+    }
+
+    /// The same for a record constructed by hand and passed to `log()`.
+    #[test]
+    fn hand_built_record_reads_the_clock_once() {
+        let logger = logger();
+        logger.flush();
+
+        let entry = LogEntry::new(Level::Info, "hand built".to_string(), "t", "f.rs", 1);
+        let before = crate::time::clock_reads();
+        logger.log(entry);
+        let after = crate::time::clock_reads();
+        logger.flush();
+
+        assert_eq!(
+            after - before,
+            1,
+            "Logger::log() read the wall clock {} time(s) for a single record",
+            after - before
+        );
+    }
 }
