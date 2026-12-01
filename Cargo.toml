@@ -1,6 +1,6 @@
 [package]
 name = "xoslog"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 # Keep in sync with the MSRV job in .github/workflows/ci.yml. 1.78 is the first
 # cargo that can read the committed v4 Cargo.lock; the newest API the crate
