@@ -64,4 +64,18 @@ fn report_per_call_cost() {
         println!("process::id()   {pid:>8.1} ns/call");
     }
     black_box(sink);
+
+    // The re-entrancy guard on the per-record path: `thread::current().id()`
+    // compared against a stored id, exactly as `Logger::log` does it.
+    let writer = std::thread::current().id();
+    let mut hits = 0u32;
+    for _ in 0..3 {
+        let tid = nanos_per_call(records, || {
+            if black_box(std::thread::current().id()) == writer {
+                hits = hits.wrapping_add(1);
+            }
+        });
+        println!("thread id       {tid:>8.1} ns/call");
+    }
+    black_box(hits);
 }

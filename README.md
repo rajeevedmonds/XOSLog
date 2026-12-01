@@ -20,6 +20,9 @@ enforced at compile time).
     resort rather than silently dropping records.
   - After `fork()` the child has no writer thread, so once the inherited queue
     fills it logs synchronously to stderr instead of blocking forever.
+  - A sink that logs through the logger driving it cannot deadlock the writer,
+    or lose its records silently: those records go straight to stderr, with a
+    one-time warning, including while `shutdown()` or drop is draining.
   - `flush()` and `shutdown()` give deterministic draining and teardown.
 - **Size-based and time-based file rotation** with a bounded number of
   backups. Rotate when the file exceeds a size threshold, on a wall-clock

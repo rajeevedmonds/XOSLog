@@ -79,15 +79,98 @@ struct Inner {
     dropped: AtomicUsize,
     json: bool,
     /// Process that owns the writer thread, compared against the current one by
-    /// [`Logger::is_forked`].
+    /// [`Inner::is_forked`].
     pid: u32,
+    /// Thread running this logger's writer loop, compared against the current
+    /// one by [`Inner::is_writer_thread`].
+    writer_thread: std::thread::ThreadId,
+    /// Whether the re-entrancy warning has already been printed.
+    warned_reentrant: AtomicBool,
+}
+
+impl Inner {
+    /// Whether this process is a `fork()` child of the one that built the
+    /// logger, and therefore has no writer thread.
+    ///
+    /// Costs a `getpid` syscall, so it is called only where the alternative is
+    /// blocking forever on a queue nothing will drain.
+    fn is_forked(&self) -> bool {
+        self.pid != std::process::id()
+    }
+
+    /// Whether the calling thread is this logger's writer thread.
+    ///
+    /// A sink that logs through the logger driving it re-enters the queue from
+    /// the one thread that drains it: any send that cannot complete silently
+    /// (queue full, or a control message awaiting an ack) would wait forever on
+    /// itself. Callers on this thread bypass the queue instead.
+    ///
+    /// Costs a thread-local lookup and an id compare, so it is safe on the
+    /// per-record path.
+    fn is_writer_thread(&self) -> bool {
+        std::thread::current().id() == self.writer_thread
+    }
+
+    /// Emit a record logged from the writer thread straight to standard error.
+    ///
+    /// The record can never go through the queue, so it is written where the
+    /// rest of the crate's last-resort output goes. Says so once per logger,
+    /// because silently moving a record is indistinguishable from dropping it.
+    fn write_reentrant(&self, entry: &LogEntry) {
+        let notice: &[u8] = if self.warned_reentrant.swap(true, Ordering::Relaxed) {
+            b""
+        } else {
+            b"[xoslog] a sink logged through its own logger; those records are written to stderr\n"
+        };
+        let _ = write_stderr_record(entry, self.json, notice);
+    }
+
+    /// Ask the writer to flush, stop and exit, then wait for it to finish.
+    ///
+    /// The channel is FIFO, so everything enqueued before this call is written
+    /// before the writer stops. Idempotent: the join handle is taken, and a
+    /// sender whose receiver is already gone fails the send instead of
+    /// blocking. Does nothing on the writer thread itself, where the join would
+    /// wait on the current thread; `Drop` reaches here from that thread when a
+    /// panicking writer unwinds the last handle.
+    fn stop_writer(&self) {
+        let (ack, rx) = mpsc::channel();
+        if !self.is_writer_thread()
+            && !self.is_forked()
+            && self.tx.send(Message::Shutdown(ack)).is_ok()
+        {
+            let _ = rx.recv();
+            if let Ok(mut handle) = self.handle.lock() {
+                if let Some(join) = handle.take() {
+                    let _ = join.join();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // Last handle gone. Drain what callers have queued and stop the writer
+        // here: dropping the sender alone would let the writer wake to a
+        // closed channel and exit with records still in the queue.
+        self.closed.store(true, Ordering::Release);
+        self.stop_writer();
+    }
 }
 
 /// A handle to a running logger.
 ///
 /// [`Logger`] is cheaply cloneable and may be shared freely across threads. All
-/// clones feed the same writer thread. The logger is fully drained when the
-/// last clone is dropped; call [`Logger::shutdown`] for deterministic teardown.
+/// clones feed the same writer thread. A sink that logs through the logger
+/// that drives it cannot deadlock the writer, or lose its records silently:
+/// they are written to standard error, with a one-time warning, including
+/// during the drain that shutdown and drop perform. Dropping the last clone
+/// flushes the queue and joins the writer thread, so queued records are still
+/// written; call [`Logger::shutdown`] to stop the writer immediately while
+/// other clones remain. The process-wide logger installed by
+/// [`crate::init_default`] is a static and is therefore never dropped, so flush
+/// it before exiting.
 #[derive(Clone)]
 pub struct Logger {
     inner: Arc<Inner>,
@@ -171,15 +254,36 @@ impl Logger {
     /// once that queue fills, the child writes its records synchronously to
     /// standard error from then on; the records already sitting in the
     /// inherited queue are never written.
+    ///
+    /// For the same reason a record logged from this logger's own writer
+    /// thread — a sink that logs through the logger driving it — is written
+    /// straight to standard error, with a one-time warning, instead of being
+    /// queued for a thread that can never take it. That holds while the logger
+    /// is closing too, so records a sink logs during the [`Logger::shutdown`]
+    /// or drop drain reach standard error instead of being swallowed. The same
+    /// applies to that logger's [`Logger::flush`] and [`Logger::shutdown`],
+    /// which are no-ops there rather than waits for an acknowledgement that
+    /// cannot come.
     pub fn log(&self, mut entry: LogEntry) {
-        if self.inner.closed.load(Ordering::Acquire) {
-            return;
-        }
         if !self.is_enabled_for(entry.level, entry.target) {
             return;
         }
         entry.timestamp = Timestamp::now(self.inner.time_offset_seconds);
         entry = entry.merge_context(crate::context::current_context());
+
+        // A sink logging through its own logger would queue work on the thread
+        // that has to drain it, and hang once the queue filled up. This is
+        // tested before `closed` on purpose: `shutdown()` and the drop drain
+        // run while the logger is closing, and the records a sink logs then
+        // must not be swallowed silently either.
+        if self.inner.is_writer_thread() {
+            self.inner.write_reentrant(&entry);
+            return;
+        }
+
+        if self.inner.closed.load(Ordering::Acquire) {
+            return;
+        }
 
         let tx = &self.inner.tx;
         let msg = Message::Log(entry);
@@ -191,10 +295,14 @@ impl Logger {
                 Ok(()) => return,
                 Err(TrySendError::Full(queued)) => {
                     if let Message::Log(entry) = &queued {
-                        if self.is_forked() {
+                        if self.inner.is_forked() {
                             // Nothing will ever drain this queue in a child, so
                             // parking on it would hang the process forever.
-                            let _ = emergency_write(entry, self.inner.json);
+                            let _ = write_stderr_record(
+                                entry,
+                                self.inner.json,
+                                b"[xoslog] forked child, logging synchronously\n",
+                            );
                             return;
                         }
                     }
@@ -214,7 +322,11 @@ impl Logger {
         };
 
         if let Err(mpsc::SendError(Message::Log(entry))) = send_result {
-            let _ = emergency_write(&entry, self.inner.json);
+            let _ = write_stderr_record(
+                &entry,
+                self.inner.json,
+                b"[xoslog] writer thread unavailable, logging synchronously\n",
+            );
         }
     }
 
@@ -253,20 +365,15 @@ impl Logger {
 
     /// Flush all pending records, stop the writer thread and join it.
     ///
-    /// After this call the logger is closed: further calls to
-    /// [`Logger::log`] are no-ops. The consumed handle is invalid; other
-    /// clones still point at the (now stopped) logger.
+    /// This is what dropping the last clone does, done immediately and even
+    /// though other clones may still exist. After this call the logger is
+    /// closed: further calls to [`Logger::log`] are no-ops, except records
+    /// logged from this logger's own writer thread, which go to standard error
+    /// for the duration of the drain (see [`Logger::log`]). The consumed handle
+    /// is invalid; other clones still point at the (now stopped) logger.
     pub fn shutdown(self) {
         self.inner.closed.store(true, Ordering::Release);
-        let (ack, rx) = mpsc::channel();
-        if self.send_ctrl(Message::Shutdown(ack)) {
-            let _ = rx.recv();
-            if let Ok(mut handle) = self.inner.handle.lock() {
-                if let Some(join) = handle.take() {
-                    let _ = join.join();
-                }
-            }
-        }
+        self.inner.stop_writer();
     }
 
     /// Number of records dropped because the queue was full (only counted
@@ -276,22 +383,14 @@ impl Logger {
         self.inner.dropped.load(Ordering::Relaxed)
     }
 
-    /// Whether this process is a `fork()` child of the one that built the
-    /// logger, and therefore has no writer thread.
-    ///
-    /// Costs a `getpid` syscall, so it is called only where the alternative is
-    /// blocking forever on a queue nothing will drain.
-    fn is_forked(&self) -> bool {
-        self.inner.pid != std::process::id()
-    }
-
     /// Send a control message to the writer thread.
     ///
-    /// Yields `false` without sending in a forked child, where no writer exists
-    /// to acknowledge: `flush`/`shutdown` would otherwise wait for an ack that
-    /// never arrives.
+    /// Yields `false` without sending when nothing can acknowledge it: in a
+    /// forked child, where no writer exists, and on the writer thread itself,
+    /// where waiting would deadlock. `flush`/`shutdown` would otherwise wait
+    /// for an ack that never arrives.
     fn send_ctrl(&self, msg: Message) -> bool {
-        !self.is_forked() && self.inner.tx.send(msg).is_ok()
+        !self.inner.is_writer_thread() && !self.inner.is_forked() && self.inner.tx.send(msg).is_ok()
     }
 }
 
@@ -613,6 +712,7 @@ impl LoggerBuilder {
         let handle = std::thread::Builder::new()
             .name("xoslog-writer".to_string())
             .spawn(move || writer_loop(rx, slots, include_location, json))?;
+        let writer_thread = handle.thread().id();
 
         let filter = Arc::new(match self.filter {
             Some(filter) => filter,
@@ -631,6 +731,8 @@ impl LoggerBuilder {
             dropped: AtomicUsize::new(0),
             json,
             pid: std::process::id(),
+            writer_thread,
+            warned_reentrant: AtomicBool::new(false),
         });
 
         Ok(Logger { inner })
@@ -787,8 +889,8 @@ fn format_record(entry: &LogEntry, include_location: bool, out: &mut Vec<u8>) {
     out.push(b'\n');
 }
 
-/// Synchronously write a record to standard error.
-fn emergency_write(entry: &LogEntry, json: bool) -> std::io::Result<()> {
+/// Synchronously write a record to standard error, preceded by `notice`.
+fn write_stderr_record(entry: &LogEntry, json: bool, notice: &[u8]) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(96 + entry.message.len());
     if json {
         crate::json::write_record(entry, false, &mut buf);
@@ -796,7 +898,7 @@ fn emergency_write(entry: &LogEntry, json: bool) -> std::io::Result<()> {
         format_record(entry, false, &mut buf);
     }
     let mut err = std::io::stderr().lock();
-    err.write_all(b"[xoslog] writer thread unavailable, logging synchronously\n")?;
+    err.write_all(notice)?;
     err.write_all(&buf)?;
     err.flush()
 }
