@@ -524,7 +524,7 @@ Cargo. This requires a [crates.io](https://crates.io) account.
 
 ```bash
 cargo login        # paste your crates.io API token
-cargo publish      # uploads xoslog 1.0.0
+cargo publish      # uploads xoslog 1.1.0
 ```
 
 Any other project can then add it as a dependency:
